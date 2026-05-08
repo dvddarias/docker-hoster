@@ -68,7 +68,7 @@ def get_container_data(dockerClient, container_id):
     info = dockerClient.inspect_container(container_id)
     container_hostname = info["Config"]["Hostname"]
     container_name = info["Name"].strip("/")
-    container_ip = info["NetworkSettings"]["IPAddress"]
+    container_ip = info["NetworkSettings"].get("IPAddress", "")
     if info["Config"]["Domainname"]:
         container_hostname = container_hostname + "." + info["Config"]["Domainname"]
     
