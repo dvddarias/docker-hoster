@@ -32,61 +32,107 @@ def main():
     #get running containers
     for c in dockerClient.containers(quiet=True, all=False):
         container_id = c["Id"]
-        container = get_container_data(dockerClient, container_id)
-        hosts[container_id] = container
+        try:
+            container = get_container_data(dockerClient, container_id)
+            hosts[container_id] = container
+        except docker.errors.NotFound:
+            continue
 
     update_hosts_file()
 
     #listen for events to keep the hosts file updated
     for e in events:
-        if e["Type"]!="container": 
+        event_type = e.get("Type")
+        action = e.get("Action") or e.get("status")
+        if not action:
             continue
-        
-        status = e["status"]
-        if status =="start":
-            container_id = e["id"]
-            container = get_container_data(dockerClient, container_id)
-            hosts[container_id] = container
-            update_hosts_file()
 
-        if status=="stop" or status=="die" or status=="destroy":
-            container_id = e["id"]
-            if container_id in hosts:
-                hosts.pop(container_id)
+        if event_type == "container":
+            container_id = (e.get("Actor") or {}).get("ID") or e.get("id")
+            if not container_id:
+                continue
+
+            if action == "start":
+                try:
+                    container = get_container_data(dockerClient, container_id)
+                except docker.errors.NotFound:
+                    continue
+                hosts[container_id] = container
                 update_hosts_file()
 
-        if status=="rename":
-            container_id = e["id"]
-            if container_id in hosts:
-                container = get_container_data(dockerClient, container_id)
-                hosts[container_id] = container
+            elif action in ("stop", "die", "destroy"):
+                if container_id in hosts:
+                    hosts.pop(container_id)
+                    update_hosts_file()
+
+            elif action == "rename":
+                if container_id in hosts:
+                    try:
+                        container = get_container_data(dockerClient, container_id)
+                    except docker.errors.NotFound:
+                        hosts.pop(container_id, None)
+                    else:
+                        hosts[container_id] = container
+                    update_hosts_file()
+
+        elif event_type == "network" and action in ("connect", "disconnect"):
+            container_id = ((e.get("Actor") or {}).get("Attributes") or {}).get("container")
+            if container_id and container_id in hosts:
+                try:
+                    container = get_container_data(dockerClient, container_id)
+                except docker.errors.NotFound:
+                    hosts.pop(container_id, None)
+                else:
+                    hosts[container_id] = container
                 update_hosts_file()
 
 
 def get_container_data(dockerClient, container_id):
     #extract all the info with the docker api
     info = dockerClient.inspect_container(container_id)
-    container_hostname = info["Config"]["Hostname"]
-    container_name = info["Name"].strip("/")
-    container_ip = info["NetworkSettings"]["IPAddress"]
-    if info["Config"]["Domainname"]:
-        container_hostname = container_hostname + "." + info["Config"]["Domainname"]
-    
+    config = info.get("Config") or {}
+    container_hostname = config.get("Hostname") or ""
+    container_name = (info.get("Name") or "").lstrip("/")
+    domainname = config.get("Domainname") or ""
+    if domainname and container_hostname:
+        container_hostname = container_hostname + "." + domainname
+
+    network_settings = info.get("NetworkSettings") or {}
+    container_ip_fallback = network_settings.get("IPAddress") or ""
+
     result = []
 
-    for values in info["NetworkSettings"]["Networks"].values():
-        
-        if not values["Aliases"]: 
+    networks = network_settings.get("Networks") or {}
+    for net_vals in networks.values():
+        if not net_vals:
+            continue
+        ip = net_vals.get("IPAddress") or ""
+        if not ip:
             continue
 
-        result.append({
-                "ip": values["IPAddress"] , 
+        domains = set()
+        aliases = net_vals.get("Aliases") or []
+        domains.update(a for a in aliases if a)
+        if container_name:
+            domains.add(container_name)
+        if container_hostname:
+            domains.add(container_hostname)
+
+        if domains:
+            result.append({
+                "ip": ip,
                 "name": container_name,
-                "domains": set(values["Aliases"] + [container_name, container_hostname])
+                "domains": sorted(domains),
             })
 
-    if container_ip:
-        result.append({"ip": container_ip, "name": container_name, "domains": [container_name, container_hostname ]})
+    if container_ip_fallback and not any(r["ip"] == container_ip_fallback for r in result):
+        domains = {d for d in (container_name, container_hostname) if d}
+        if domains:
+            result.append({
+                "ip": container_ip_fallback,
+                "name": container_name,
+                "domains": sorted(domains),
+            })
 
     return result
 
@@ -103,18 +149,18 @@ def update_hosts_file():
 
     #read all the lines of thge original file
     lines = []
-    with open(hosts_path,"r+") as hosts_file:
+    with open(hosts_path, "r") as hosts_file:
         lines = hosts_file.readlines()
 
     #remove all the lines after the known pattern
     for i,line in enumerate(lines):
         if line==enclosing_pattern:
             lines = lines[:i]
-            break;
+            break
 
     #remove all the trailing newlines on the line list
-    if lines:
-        while lines[-1].strip()=="": lines.pop()
+    while lines and lines[-1].strip() == "":
+        lines.pop()
 
     #append all the domain lines
     if len(hosts)>0:
@@ -137,7 +183,7 @@ def update_hosts_file():
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Synchronize running docker container IPs with host /etc/hosts file.')
-    parser.add_argument('socket', type=str, nargs="?", default="tmp/docker.sock", help='The docker socket to listen for docker events.')
+    parser.add_argument('socket', type=str, nargs="?", default="/tmp/docker.sock", help='The docker socket to listen for docker events.')
     parser.add_argument('file', type=str, nargs="?", default="/tmp/hosts", help='The /etc/hosts file to sync the containers with.')
     return parser.parse_args()
 
